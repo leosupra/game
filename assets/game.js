@@ -1,4 +1,3 @@
-// Protect Leo 0.4
 // Controls: UP/DOWN arrows, or hold the top / bottom half of the screen.
 //
 // SCALING: the game is played in "world units". The world is always
@@ -27,9 +26,6 @@ const SAFE_GAP = LION_SIZE + 50;   // free vertical space always left near the s
 const SHAKE_TIME = 450;            // ms of screen shake after a hit
 const RESTART_DELAY = 700;         // ms before a tap/space can restart
 // Touch / mouse: hold the top half to go up, the bottom half to go down.
-const HOLD_DELAY = 80;             // ms a press must last before Leo moves (taps are ignored)
-const HOLD_RAMP = 250;             // ms to go from HOLD_MIN_SPEED to full speed
-const HOLD_MIN_SPEED = 0.4;        // speed share right after HOLD_DELAY
 const IS_TOUCH = typeof window !== 'undefined' && ('ontouchstart' in window || navigator.maxTouchPoints > 0);
 const MAX_PIXEL_DENSITY = 2;       // sharp enough for pixel art, saves work on 3x phone screens
 const HIGH_SCORE_KEY = 'protectLeoHighScore';
@@ -56,9 +52,7 @@ let speedIncreaseTimer;
 let gameStarted = false;
 let gameOver = false;
 let hitTime = 0;
-let holdDir = 0;      // -1 up, 1 down, 0 nothing held
-let holdStart = 0;
-let roundStart = 0;
+const pointers = new Map(); // finger / mouse button id -> latest y (screen px)
 
 function preload() {
   lion = loadImage('assets/1.chd');
@@ -74,6 +68,7 @@ function setup() {
   canvas = createCanvas(windowWidth, windowHeight);
   stage = select('#stage');
   if (stage) canvas.parent(stage);
+  setupPointers();
   textFont(FONT);
   updateScale();
   buildLumMap();
@@ -142,7 +137,6 @@ function draw() {
     drawHitFlash();
     if (millis() - hitTime >= SHAKE_TIME) drawGameOver();
   } else {
-    drawTouchZones();
     drawScore();
   }
 }
@@ -365,54 +359,13 @@ function handleInput() {
     lionY -= step;
   } else if (keyIsDown(DOWN_ARROW)) {
     lionY += step;
-  } else {
-    // Which half is held? The newest finger wins if several are down.
-    let py = null;
-    if (touches.length > 0) py = touches[touches.length - 1].y;
-    else if (mouseIsPressed) py = mouseY;
-    const dir = py === null ? 0 : (py < height / 2 ? -1 : 1);
-
-    if (dir !== holdDir) {          // new press, or finger moved to the other half
-      holdDir = dir;
-      holdStart = millis();
-    }
-    const held = millis() - holdStart;
-    if (dir !== 0 && held >= HOLD_DELAY) {
-      const ramp = constrain(map(held, HOLD_DELAY, HOLD_DELAY + HOLD_RAMP, HOLD_MIN_SPEED, 1), HOLD_MIN_SPEED, 1);
-      lionY += dir * step * ramp;
-    }
+  } else if (pointers.size > 0) {
+    // Newest finger wins. Top half = up, bottom half = down, full speed at once.
+    const y = [...pointers.values()].pop();
+    lionY += (y < height / 2 ? -1 : 1) * step;
   }
 
   lionY = constrain(lionY, 0, WORLD_H - LION_SIZE);
-}
-
-// Phone only: faint up/down arrows. Shown for the first seconds of a round,
-// and on the half being held so the player sees their press is working.
-function drawTouchZones() {
-  if (!IS_TOUCH) return;
-  const intro = millis() - roundStart < 2500;
-  const halfH = height / 2;
-  const sz = uiSize(54);
-  textAlign(CENTER, CENTER);
-  textSize(sz);
-  noStroke();
-  for (const dir of [-1, 1]) {
-    const active = holdDir === dir && millis() - holdStart >= HOLD_DELAY;
-    if (!intro && !active) continue;
-    const top = dir < 0 ? 0 : halfH;
-    fill(255, 255, 255, active ? 22 : 12);
-    rect(0, top, width, halfH);
-    fill(255, 255, 255, active ? 150 : 90);
-    text(dir < 0 ? '\u25B2' : '\u25BC', width * 0.82, top + halfH / 2);
-  }
-  if (intro) {
-    stroke(255, 60);
-    strokeWeight(2);
-    drawingContext.setLineDash([10, 10]);
-    line(0, halfH, width, halfH);
-    drawingContext.setLineDash([]);
-    noStroke();
-  }
 }
 
 function startOrRestart() {
@@ -437,17 +390,23 @@ function keyPressed() {
   if (keyCode === UP_ARROW || keyCode === DOWN_ARROW) return false;
 }
 
-function mousePressed() {
-  startOrRestart();
-}
-
-function touchStarted() {
-  startOrRestart();
-  return false; // stops the phone from also sending a mouse click, scrolling or zooming
-}
-
-function touchMoved() {
-  return false;
+// Pointer events cover touch, mouse and pen the same way and fire reliably on
+// phones. A finger held still keeps Leo moving until it is lifted.
+function setupPointers() {
+  const el = canvas.elt;
+  el.style.touchAction = 'none';
+  const set = e => pointers.set(e.pointerId, e.clientY);
+  const drop = e => pointers.delete(e.pointerId);
+  el.addEventListener('pointerdown', e => {
+    e.preventDefault();
+    try { el.setPointerCapture(e.pointerId); } catch (err) {}
+    set(e);
+    startOrRestart();
+  }, { passive: false });
+  el.addEventListener('pointermove', e => { if (pointers.has(e.pointerId)) set(e); });
+  for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) el.addEventListener(type, drop);
+  el.addEventListener('contextmenu', e => e.preventDefault()); // no long-press menu
+  window.addEventListener('blur', () => pointers.clear());
 }
 
 // ---------- Game logic (world units) ----------
@@ -462,8 +421,6 @@ function resetGame() {
   gameOver = false;
   newHighScore = false;
   speedIncreaseTimer = millis();
-  roundStart = millis();
-  holdDir = 0;
 }
 
 function updateGame() {
