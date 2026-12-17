@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <title>Protect Leo 0.4</title>
+    <link href="assets/images/icon.ico" rel="icon">
+    <link href="assets/images/icon.ico" rel="apple-touch-icon">
+    <style>
+        html, body {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            background: #000;
+            touch-action: none;
+            -webkit-user-select: none;
+            user-select: none;
+            -webkit-touch-callout: none;
+        }
+        /* The background is drawn by the browser once, not by the game every frame. */
+        #stage {
+            position: fixed;
+            inset: 0;
+            background: #1a0500 url("assets/3.chd") center / cover no-repeat;
+        }
+        #stage canvas { display: block; }
+        /* p5's loading message, shown while the music and pictures download */
+        #p5_loading {
+            position: fixed;
+            inset: 0;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            color: #fff;
+            font: bold 28px 'Arial Black', Impact, Arial, sans-serif;
+            text-shadow: 0 0 6px #000, 0 0 2px #000;
+            z-index: 1;
+        }
+    </style>
+    <script src="assets/p5.min.js"></script>
+    <script src="assets/p5.sound.min.js"></script>
+    <script src="assets/game.js"></script>
+</head>
+<body>
+    <div id="stage"></div>
+</body>
+</html>
