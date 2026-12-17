@@ -1,4 +1,4 @@
-// Protect Leo 0.4.4
+// Protect Leo 0.4
 // Controls: UP/DOWN arrows, or hold the top / bottom half of the screen.
 //
 // SCALING: the game is played in "world units". The world is always
