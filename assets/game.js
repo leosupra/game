@@ -1,5 +1,5 @@
-// Protect Leo 0.4
-// Controls: UP/DOWN arrows, or drag / hold the mouse or a finger on the screen.
+// Protect Leo 0.4.4
+// Controls: UP/DOWN arrows, or hold the top / bottom half of the screen.
 //
 // SCALING: the game is played in "world units". The world is always
 // WORLD_H units tall; its width follows the screen's shape. Everything is
@@ -26,12 +26,20 @@ const COIN_SIZE = 36;
 const SAFE_GAP = LION_SIZE + 50;   // free vertical space always left near the spawn edge
 const SHAKE_TIME = 450;            // ms of screen shake after a hit
 const RESTART_DELAY = 700;         // ms before a tap/space can restart
+// Touch / mouse: hold the top half to go up, the bottom half to go down.
+const HOLD_DELAY = 80;             // ms a press must last before Leo moves (taps are ignored)
+const HOLD_RAMP = 250;             // ms to go from HOLD_MIN_SPEED to full speed
+const HOLD_MIN_SPEED = 0.4;        // speed share right after HOLD_DELAY
+const IS_TOUCH = typeof window !== 'undefined' && ('ontouchstart' in window || navigator.maxTouchPoints > 0);
 const MAX_PIXEL_DENSITY = 2;       // sharp enough for pixel art, saves work on 3x phone screens
 const HIGH_SCORE_KEY = 'protectLeoHighScore';
 const FONT = "'Arial Black', 'Arial Bold', Impact, Arial, sans-serif";
 
 // ---------- State ----------
-let lion, rockImg, bgMusic;
+let lion, rockImg, bgMusic, bgImg;
+let lumMap = null;    // brightness of the background, one value per LUM_CELL px
+let sceneDim = 0;     // how much the screen behind the text is darkened (0..1)
+let baseDim = 0;      // darkening from dimScreen() alone, before any panel
 let canvas, stage;
 let S = 1;            // pixels per world unit
 let worldW = 1280;    // world width in units
@@ -48,11 +56,15 @@ let speedIncreaseTimer;
 let gameStarted = false;
 let gameOver = false;
 let hitTime = 0;
+let holdDir = 0;      // -1 up, 1 down, 0 nothing held
+let holdStart = 0;
+let roundStart = 0;
 
 function preload() {
   lion = loadImage('assets/1.chd');
   rockImg = loadImage('assets/2.chd');
   bgMusic = loadSound('assets/4.chd');
+  bgImg = loadImage('assets/3.chd'); // only sampled for text contrast; the page draws it
   // The background (assets/3.chd) is drawn by the page itself (see index.html),
   // so it costs nothing per frame, even on a 4K screen.
 }
@@ -64,6 +76,7 @@ function setup() {
   if (stage) canvas.parent(stage);
   textFont(FONT);
   updateScale();
+  buildLumMap();
   highScore = loadHighScore();
   resetGame();
 }
@@ -77,6 +90,7 @@ function windowResized() {
   const oldW = worldW;
   resizeCanvas(windowWidth, windowHeight);
   updateScale();
+  buildLumMap();
   // Keep rocks and coins at the same relative position across the screen.
   const k = worldW / oldW;
   for (const r of rocks) r.x *= k;
@@ -101,7 +115,7 @@ function rockSpeed() {
 // Text size in screen pixels: grows with the screen.
 // (outlinedText shrinks a line further if it would not fit across the screen.)
 function uiSize(base) {
-  return base * constrain(S, 0.6, 3);
+  return base * ui();
 }
 
 // ---------- Main loop ----------
@@ -128,6 +142,7 @@ function draw() {
     drawHitFlash();
     if (millis() - hitTime >= SHAKE_TIME) drawGameOver();
   } else {
+    drawTouchZones();
     drawScore();
   }
 }
@@ -145,22 +160,144 @@ function setShake() {
 }
 
 // ---------- Text helpers (screen pixels) ----------
+// Text colours.
+const GOLD = [255, 205, 60];
+const GREEN = [130, 235, 80];
+const WHITE = 255;
+const SOFT = 225;
+const RED = [255, 120, 95];
+
+function ui() {
+  return constrain(S, 0.6, 3);
+}
+
+// ---------- Adaptive text contrast ----------
+// The background is drawn at "cover" size by the page. We draw the same crop
+// into a small hidden buffer once (and on resize), and store how bright each
+// cell is. Every text line then looks at what is really behind it and gets a
+// soft shadow just strong enough to reach the WCAG contrast level:
+// 4.5:1 for small text, 3:1 for large text. Over dark rock: no shadow.
+const LUM_CELL = 8;
+const lumCache = new Map();
+
+function srgbToLinear(c) {
+  c /= 255;
+  return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
+}
+function luminance(r, g, b) {
+  return 0.2126 * srgbToLinear(r) + 0.7152 * srgbToLinear(g) + 0.0722 * srgbToLinear(b);
+}
+
+function buildLumMap() {
+  lumCache.clear();
+  const cols = ceil(width / LUM_CELL), rows = ceil(height / LUM_CELL);
+  const g = createGraphics(cols, rows);
+  g.pixelDensity(1);
+  const s = max(cols / bgImg.width, rows / bgImg.height);
+  g.image(bgImg, (cols - bgImg.width * s) / 2, (rows - bgImg.height * s) / 2, bgImg.width * s, bgImg.height * s);
+  g.loadPixels();
+  const map = new Float32Array(cols * rows);
+  for (let i = 0; i < map.length; i++) {
+    map[i] = luminance(g.pixels[i * 4], g.pixels[i * 4 + 1], g.pixels[i * 4 + 2]);
+  }
+  g.remove();
+  lumMap = { cols, rows, map };
+}
+
+// Brightness behind a box: the 90th-percentile value, so text stays readable
+// over the brightest spots it touches, not just on average.
+function backgroundLum(x, y, w, h) {
+  const { cols, rows, map } = lumMap;
+  const c0 = constrain(floor(x / LUM_CELL), 0, cols - 1), c1 = constrain(ceil((x + w) / LUM_CELL), 1, cols);
+  const r0 = constrain(floor(y / LUM_CELL), 0, rows - 1), r1 = constrain(ceil((y + h) / LUM_CELL), 1, rows);
+  const vals = [];
+  for (let r = r0; r < r1; r++) for (let c = c0; c < c1; c++) vals.push(map[r * cols + c]);
+  vals.sort((a, b) => a - b);
+  return vals[floor(vals.length * 0.9)] || 0;
+}
+
+// How dark (0..1) the shadow behind the text must be to reach the target contrast.
+function scrimAlpha(textLum, bgLum, large) {
+  const target = large ? 3 : 4.5;
+  const maxBg = (textLum + 0.05) / target - 0.05;      // brightest background allowed
+  const shown = bgLum * (1 - sceneDim);                 // after the screen's own darkening
+  if (shown <= maxBg) return 0;
+  // Black at opacity a leaves shown * (1 - a) of the brightness.
+  return maxBg <= 0 ? 0.88 : constrain(1 - maxBg / shown, 0, 0.88);
+}
+
+// Soft, feathered dark area behind a box (a canvas shadow of an off-screen rect).
+function softScrim(x, y, w, h, alpha, blur) {
+  if (alpha <= 0.01) return;
+  const ctx = drawingContext, pd = pixelDensity(), off = 100000;
+  ctx.save();
+  ctx.shadowColor = `rgba(0,0,0,${alpha})`;
+  ctx.shadowBlur = blur * pd;
+  ctx.shadowOffsetX = off * pd;
+  ctx.fillStyle = '#000';
+  ctx.fillRect(x - off, y, w, h);
+  ctx.restore();
+}
+
 function outlinedText(str, x, y, size, col) {
   textSize(size);
-  const maxW = width * 0.92;
+  const maxW = width * 0.86;
   if (textWidth(str) > maxW) {
     size *= maxW / textWidth(str);
     textSize(size);
   }
+
+  // Where the text box is, from the current alignment.
+  const w = textWidth(str), h = size * 1.15;
+  const ha = _renderer._textAlign, va = _renderer._textBaseline;
+  const left = ha === CENTER ? x - w / 2 : ha === RIGHT ? x - w : x;
+  const top = va === CENTER ? y - h / 2 : va === TOP ? y : y - h * 0.8;
+
+  const key = `${str}|${round(left)}|${round(top)}|${round(size)}|${sceneDim}`;
+  let a = lumCache.get(key);
+  if (a === undefined) {
+    const c = color(col);
+    const tl = luminance(red(c), green(c), blue(c));
+    a = scrimAlpha(tl, backgroundLum(left, top, w, h), size >= 24);
+    if (lumCache.size > 500) lumCache.clear();
+    lumCache.set(key, a);
+  }
+  const pad = size * 0.45;
+  // A blurred shadow is ~15% lighter in the middle than its set value, so compensate.
+  softScrim(left - pad * 0.4, top - h * 0.15, w + pad * 0.8, h * 1.3, min(0.92, a / 0.85), pad * 1.6);
+
+  // Thin outline + slight shadow for crisp edges.
+  const ctx = drawingContext;
+  ctx.save();
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.6)';
+  ctx.shadowBlur = size * 0.2;
   stroke(0);
-  strokeWeight(max(3, size / 7));
+  strokeWeight(max(2, size / 9));
   strokeJoin(ROUND);
   fill(col);
   text(str, x, y);
+  ctx.restore();
   noStroke();
 }
 
+// Dark rounded box for menu screens. It also tells the WCAG check how dark the
+// box is, so text on it only gets an extra shadow if the box alone isn't enough.
+function panel(cx, top, bottom, w, alpha = 175) {
+  w = min(w, width * 0.94);
+  const r = 18 * ui();
+  noStroke();
+  fill(0, alpha);
+  rect(cx - w / 2, top, w, bottom - top, r);
+  stroke(255, 200, 60, 90);
+  strokeWeight(2);
+  noFill();
+  rect(cx - w / 2, top, w, bottom - top, r);
+  noStroke();
+  sceneDim = 1 - (1 - baseDim) * (1 - alpha / 255);
+}
+
 function dimScreen(alpha) {
+  baseDim = sceneDim = alpha / 255;
   noStroke();
   fill(0, alpha);
   rect(0, 0, width, height);
@@ -168,26 +305,30 @@ function dimScreen(alpha) {
 
 function displayStartScreen() {
   dimScreen(110);
+  const cx = width / 2;
+  panel(cx, height * 0.12, height * 0.81, 760 * ui());
   textAlign(CENTER, CENTER);
-  outlinedText('PROTECT LEO', width / 2, height * 0.22, uiSize(64), color(255, 200, 60));
-  outlinedText('The volcano is erupting!', width / 2, height * 0.38, uiSize(30), 255);
-  outlinedText('Steer Leo away from the falling rocks', width / 2, height * 0.46, uiSize(24), 255);
-  outlinedText(`and grab coins for +${COIN_VALUE} points.`, width / 2, height * 0.52, uiSize(24), 255);
-  outlinedText('Move: UP / DOWN arrows, or drag on the screen', width / 2, height * 0.63, uiSize(20), color(200));
+  outlinedText('PROTECT LEO', cx, height * 0.22, uiSize(64), GOLD);
+  outlinedText('The volcano is erupting!', cx, height * 0.37, uiSize(30), WHITE);
+  outlinedText('Dodge the falling rocks', cx, height * 0.46, uiSize(24), WHITE);
+  outlinedText(`Grab coins for +${COIN_VALUE} points`, cx, height * 0.52, uiSize(24), WHITE);
+  outlinedText(IS_TOUCH ? 'Hold top or bottom of screen to move' : 'Move: UP / DOWN arrow keys', cx, height * 0.63, uiSize(20), SOFT);
   if (highScore > 0) {
-    outlinedText(`Best: ${highScore}`, width / 2, height * 0.74, uiSize(26), color(76, 187, 23));
+    outlinedText(`Best: ${highScore}`, cx, height * 0.73, uiSize(26), GOLD);
   }
   if (floor(millis() / 500) % 2 === 0) {
-    outlinedText('Press SPACE or tap to start', width / 2, height * 0.88, uiSize(30), 255);
+    panel(cx, height * 0.84, height * 0.92, 560 * ui());
+    outlinedText(IS_TOUCH ? 'Tap to start' : 'Press SPACE to start', cx, height * 0.88, uiSize(30), WHITE);
   }
 }
 
 function drawScore() {
-  const m = 14 * constrain(S, 0.6, 3);
+  const m = 18 * ui();
+  baseDim = sceneDim = 0; // no box: the WCAG shadow does the work
   textAlign(LEFT, TOP);
-  outlinedText(`Score: ${score}`, m, m, uiSize(28), color(76, 187, 23));
+  outlinedText(`Score: ${score}`, m, m, uiSize(28), GREEN);
   textAlign(RIGHT, TOP);
-  outlinedText(`Best: ${max(score, highScore)}`, width - m, m, uiSize(22), 255);
+  outlinedText(`Best: ${max(score, highScore)}`, width - m, m, uiSize(22), GOLD);
 }
 
 function drawHitFlash() {
@@ -200,16 +341,19 @@ function drawHitFlash() {
 
 function drawGameOver() {
   dimScreen(90);
+  const cx = width / 2;
+  panel(cx, height * 0.17, height * 0.65, 680 * ui());
   textAlign(CENTER, CENTER);
-  outlinedText('Leo was hit!', width / 2, height * 0.28, uiSize(56), color(255, 90, 60));
-  outlinedText(`Score: ${score}`, width / 2, height * 0.45, uiSize(40), color(76, 187, 23));
+  outlinedText('Leo was hit!', cx, height * 0.28, uiSize(56), RED);
+  outlinedText(`Score: ${score}`, cx, height * 0.45, uiSize(40), GREEN);
   if (newHighScore) {
-    outlinedText('NEW HIGH SCORE!', width / 2, height * 0.56, uiSize(32), color(255, 200, 60));
+    outlinedText('NEW HIGH SCORE!', cx, height * 0.56, uiSize(32), GOLD);
   } else {
-    outlinedText(`Best: ${highScore}`, width / 2, height * 0.56, uiSize(28), 255);
+    outlinedText(`Best: ${highScore}`, cx, height * 0.56, uiSize(28), GOLD);
   }
   if (millis() - hitTime > RESTART_DELAY) {
-    outlinedText('Press SPACE or tap to try again', width / 2, height * 0.85, uiSize(30), 255);
+    panel(cx, height * 0.81, height * 0.89, 620 * ui());
+    outlinedText(IS_TOUCH ? 'Tap to try again' : 'Press SPACE to try again', cx, height * 0.85, uiSize(30), WHITE);
   }
 }
 
@@ -217,23 +361,58 @@ function drawGameOver() {
 function handleInput() {
   const step = lionSpeed() * timeStep();
 
-  // Finger or mouse held down: Leo glides toward that height.
-  let targetY = null;
-  if (touches.length > 0) {
-    targetY = touches[0].y / S - LION_SIZE / 2;
-  } else if (mouseIsPressed) {
-    targetY = mouseY / S - LION_SIZE / 2;
-  }
-
   if (keyIsDown(UP_ARROW)) {
     lionY -= step;
   } else if (keyIsDown(DOWN_ARROW)) {
     lionY += step;
-  } else if (targetY !== null) {
-    lionY += constrain(targetY - lionY, -step, step);
+  } else {
+    // Which half is held? The newest finger wins if several are down.
+    let py = null;
+    if (touches.length > 0) py = touches[touches.length - 1].y;
+    else if (mouseIsPressed) py = mouseY;
+    const dir = py === null ? 0 : (py < height / 2 ? -1 : 1);
+
+    if (dir !== holdDir) {          // new press, or finger moved to the other half
+      holdDir = dir;
+      holdStart = millis();
+    }
+    const held = millis() - holdStart;
+    if (dir !== 0 && held >= HOLD_DELAY) {
+      const ramp = constrain(map(held, HOLD_DELAY, HOLD_DELAY + HOLD_RAMP, HOLD_MIN_SPEED, 1), HOLD_MIN_SPEED, 1);
+      lionY += dir * step * ramp;
+    }
   }
 
   lionY = constrain(lionY, 0, WORLD_H - LION_SIZE);
+}
+
+// Phone only: faint up/down arrows. Shown for the first seconds of a round,
+// and on the half being held so the player sees their press is working.
+function drawTouchZones() {
+  if (!IS_TOUCH) return;
+  const intro = millis() - roundStart < 2500;
+  const halfH = height / 2;
+  const sz = uiSize(54);
+  textAlign(CENTER, CENTER);
+  textSize(sz);
+  noStroke();
+  for (const dir of [-1, 1]) {
+    const active = holdDir === dir && millis() - holdStart >= HOLD_DELAY;
+    if (!intro && !active) continue;
+    const top = dir < 0 ? 0 : halfH;
+    fill(255, 255, 255, active ? 22 : 12);
+    rect(0, top, width, halfH);
+    fill(255, 255, 255, active ? 150 : 90);
+    text(dir < 0 ? '\u25B2' : '\u25BC', width * 0.82, top + halfH / 2);
+  }
+  if (intro) {
+    stroke(255, 60);
+    strokeWeight(2);
+    drawingContext.setLineDash([10, 10]);
+    line(0, halfH, width, halfH);
+    drawingContext.setLineDash([]);
+    noStroke();
+  }
 }
 
 function startOrRestart() {
@@ -283,6 +462,8 @@ function resetGame() {
   gameOver = false;
   newHighScore = false;
   speedIncreaseTimer = millis();
+  roundStart = millis();
+  holdDir = 0;
 }
 
 function updateGame() {
