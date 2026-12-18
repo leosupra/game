@@ -1,4 +1,4 @@
-// Controls: UP/DOWN arrows, or hold the top / bottom half of the screen.
+// Controls: UP/DOWN arrows, or drag one finger up/down to move Leo.
 //
 // SCALING: the game is played in "world units". The world is always
 // WORLD_H units tall; its width follows the screen's shape. Everything is
@@ -25,7 +25,7 @@ const COIN_SIZE = 36;
 const SAFE_GAP = LION_SIZE + 50;   // free vertical space always left near the spawn edge
 const SHAKE_TIME = 450;            // ms of screen shake after a hit
 const RESTART_DELAY = 700;         // ms before a tap/space can restart
-// Touch / mouse: hold the top half to go up, the bottom half to go down.
+// Touch / mouse: drag vertically to move Leo; lifting your finger stops him.
 const IS_TOUCH = typeof window !== 'undefined' && ('ontouchstart' in window || navigator.maxTouchPoints > 0);
 const MAX_PIXEL_DENSITY = 2;       // sharp enough for pixel art, saves work on 3x phone screens
 const HIGH_SCORE_KEY = 'protectLeoHighScore';
@@ -52,7 +52,9 @@ let speedIncreaseTimer;
 let gameStarted = false;
 let gameOver = false;
 let hitTime = 0;
-const pointers = new Map(); // finger / mouse button id -> latest y (screen px)
+let activePointerId = null; // one active finger / mouse pointer at a time
+let pointerY = 0;            // pointer Y in canvas coordinates
+let pointerOffset = 0;       // keeps Leo in place when the drag starts
 
 function preload() {
   lion = loadImage('assets/1.chd');
@@ -82,6 +84,7 @@ function updateScale() {
 }
 
 function windowResized() {
+  activePointerId = null; // require a fresh touch after orientation/viewport changes
   const oldW = worldW;
   resizeCanvas(windowWidth, windowHeight);
   updateScale();
@@ -306,7 +309,7 @@ function displayStartScreen() {
   outlinedText('The volcano is erupting!', cx, height * 0.37, uiSize(30), WHITE);
   outlinedText('Dodge the falling rocks', cx, height * 0.46, uiSize(24), WHITE);
   outlinedText(`Grab coins for +${COIN_VALUE} points`, cx, height * 0.52, uiSize(24), WHITE);
-  outlinedText(IS_TOUCH ? 'Hold top or bottom of screen to move' : 'Move: UP / DOWN arrow keys', cx, height * 0.63, uiSize(20), SOFT);
+  outlinedText(IS_TOUCH ? 'Drag up / down to move Leo' : 'Move: UP / DOWN arrow keys', cx, height * 0.63, uiSize(20), SOFT);
   if (highScore > 0) {
     outlinedText(`Best: ${highScore}`, cx, height * 0.73, uiSize(26), GOLD);
   }
@@ -359,10 +362,11 @@ function handleInput() {
     lionY -= step;
   } else if (keyIsDown(DOWN_ARROW)) {
     lionY += step;
-  } else if (pointers.size > 0) {
-    // Newest finger wins. Top half = up, bottom half = down, full speed at once.
-    const y = [...pointers.values()].pop();
-    lionY += (y < height / 2 ? -1 : 1) * step;
+  } else if (activePointerId !== null) {
+    // Finger position controls Leo continuously. The offset prevents a jump
+    // when the user first touches the screen.
+    const pointerWorldY = pointerY * (WORLD_H / height);
+    lionY = pointerWorldY + pointerOffset - LION_SIZE / 2;
   }
 
   lionY = constrain(lionY, 0, WORLD_H - LION_SIZE);
@@ -390,23 +394,43 @@ function keyPressed() {
   if (keyCode === UP_ARROW || keyCode === DOWN_ARROW) return false;
 }
 
-// Pointer events cover touch, mouse and pen the same way and fire reliably on
-// phones. A finger held still keeps Leo moving until it is lifted.
+// Pointer events cover touch, mouse and pen. One pointer controls Leo at a
+// time, and coordinates are converted from viewport space to canvas space.
 function setupPointers() {
   const el = canvas.elt;
   el.style.touchAction = 'none';
-  const set = e => pointers.set(e.pointerId, e.clientY);
-  const drop = e => pointers.delete(e.pointerId);
+
+  const canvasY = e => {
+    const rect = el.getBoundingClientRect();
+    const rectHeight = rect.height || height;
+    return (e.clientY - rect.top) * (height / rectHeight);
+  };
+
+  const drop = e => {
+    if (e.pointerId === activePointerId) activePointerId = null;
+  };
+
   el.addEventListener('pointerdown', e => {
     e.preventDefault();
-    try { el.setPointerCapture(e.pointerId); } catch (err) {}
-    set(e);
+    if (activePointerId !== null) return; // ignore extra fingers until the first lifts
+
     startOrRestart();
+    activePointerId = e.pointerId;
+    try { el.setPointerCapture(e.pointerId); } catch (err) {}
+
+    pointerY = canvasY(e);
+    pointerOffset = lionY + LION_SIZE / 2 - pointerY * (WORLD_H / height);
   }, { passive: false });
-  el.addEventListener('pointermove', e => { if (pointers.has(e.pointerId)) set(e); });
-  for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) el.addEventListener(type, drop);
+
+  el.addEventListener('pointermove', e => {
+    if (e.pointerId === activePointerId) pointerY = canvasY(e);
+  });
+
+  for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+    el.addEventListener(type, drop);
+  }
   el.addEventListener('contextmenu', e => e.preventDefault()); // no long-press menu
-  window.addEventListener('blur', () => pointers.clear());
+  window.addEventListener('blur', () => { activePointerId = null; });
 }
 
 // ---------- Game logic (world units) ----------
